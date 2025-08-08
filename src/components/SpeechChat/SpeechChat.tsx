@@ -1,10 +1,11 @@
 import { useState, useEffect, useRef } from 'react';
-import { Mic, MicOff, Radio, Square, Loader, Trash2, AlertCircle } from 'lucide-react';
+import { Mic, MicOff, Radio, Square, Loader, Trash2, AlertCircle, Volume2, VolumeX, Play, Pause } from 'lucide-react';
 import NativeSpeechRecognition from './NativeSpeechRecognition';
 import WhisperRecognition from './WhisperRecognition';
+import TextToSpeechService from './TextToSpeechService';
 
-// Speech recognition states
-type SpeechState = 'idle' | 'listening' | 'recording' | 'processing';
+// Extended speech states to include TTS
+type SpeechState = 'idle' | 'listening' | 'recording' | 'processing' | 'loading-audio' | 'playing-audio';
 
 const SpeechChat: React.FC = () => {
   const [transcription, setTranscription] = useState('');
@@ -14,6 +15,14 @@ const SpeechChat: React.FC = () => {
   // Service instances
   const nativeSpeechRef = useRef<NativeSpeechRecognition | null>(null);
   const whisperSpeechRef = useRef<WhisperRecognition | null>(null);
+  const ttsServiceRef = useRef<TextToSpeechService | null>(null);
+  
+  // Chatbot settings
+  const [autoChatbot, setAutoChatbot] = useState(
+    import.meta.env.VITE_CHATBOT_AUTO_PLAY === 'true'
+  );
+  const [chunksReceived, setChunksReceived] = useState(0);
+  const [playbackProgress, setPlaybackProgress] = useState({ current: 0, total: 0 });
 
   // Auto-detect and determine the best provider
   const getBestProvider = (): 'native' | 'whisper' => {
@@ -45,6 +54,32 @@ const SpeechChat: React.FC = () => {
       onRecordingStart: () => setState('recording'),
       onRecordingStop: () => setState('processing')
     });
+
+    // Initialize Chatbot Service
+    if (TextToSpeechService.isAvailable()) {
+      ttsServiceRef.current = new TextToSpeechService({
+        onResult: handleChatbotResult,
+        onStart: () => setState('loading-audio'),
+        onEnd: () => setState('idle'),
+        onAudioStart: () => setState('playing-audio'),
+        onAudioEnd: () => setState('idle'),
+        onChunkReceived: (chunkNumber) => setChunksReceived(chunkNumber + 1),
+        onStreamingStart: () => {
+          setChunksReceived(0);
+          setPlaybackProgress({ current: 0, total: 0 });
+        }
+      });
+      
+      // Set default to stable quality for smoothest experience
+      ttsServiceRef.current.setOptimizationLevel('stable');
+    }
+
+    // Cleanup on unmount
+    return () => {
+      if (ttsServiceRef.current) {
+        ttsServiceRef.current.cleanup();
+      }
+    };
   }, []);
 
   // Handle speech recognition results (both success and errors)
@@ -55,6 +90,27 @@ const SpeechChat: React.FC = () => {
     } else {
       setTranscription(result);
       setError('');
+      
+      // Auto-trigger chatbot if enabled and available
+      if (autoChatbot && ttsServiceRef.current && TextToSpeechService.isAvailable()) {
+        ttsServiceRef.current.askChatbot(result);
+      }
+    }
+  };
+
+  // Handle chatbot results (success/error messages)
+  const handleChatbotResult = (result: string) => {
+    if (result.startsWith('ERROR:')) {
+      // Chatbot failed, but keep transcription - show chatbot error separately
+      setError(result.replace('ERROR: ', ''));
+    } else if (result.startsWith('SUCCESS:')) {
+      // Chatbot response completed successfully, clear any previous errors
+      setError('');
+      // Update final playback progress
+      if (ttsServiceRef.current) {
+        const progress = ttsServiceRef.current.getPlaybackProgress();
+        setPlaybackProgress(progress);
+      }
     }
   };
 
@@ -86,31 +142,59 @@ const SpeechChat: React.FC = () => {
     }
   };
 
+  // Manual chatbot controls
+  const askChatbot = () => {
+    if (transcription && ttsServiceRef.current) {
+      ttsServiceRef.current.askChatbot(transcription);
+    }
+  };
+
+  const stopChatbot = () => {
+    if (ttsServiceRef.current) {
+      ttsServiceRef.current.stopCurrentAudio();
+    }
+  };
+
+  const toggleAutoChatbot = () => {
+    setAutoChatbot(!autoChatbot);
+  };
+
   // Clear transcription and errors
   const handleClear = () => {
     setTranscription('');
     setError('');
+    // Stop any playing audio
+    if (ttsServiceRef.current) {
+      ttsServiceRef.current.stopCurrentAudio();
+    }
   };
 
-  // Get current provider info
+  // Get current provider info including TTS status
   const getCurrentProviderInfo = () => {
     const actualProvider = getBestProvider();
     const isNativeSupported = NativeSpeechRecognition.isSupported();
     const isWhisperAvailable = WhisperRecognition.isAvailable();
+    const isTTSAvailable = TextToSpeechService.isAvailable();
     
     if (actualProvider === 'native') {
       return {
         name: 'Native Speech Recognition',
-        description: isNativeSupported ? 'Instant voice recognition' : 'Not supported in this browser',
+        description: isNativeSupported 
+          ? `Instant voice recognition${isTTSAvailable ? ' + TTS' : ''}` 
+          : 'Not supported in this browser',
         available: isNativeSupported,
-        type: 'native' as const
+        type: 'native' as const,
+        ttsAvailable: isTTSAvailable
       };
     } else {
       return {
         name: 'Whisper AI Recognition',
-        description: isWhisperAvailable ? 'High-accuracy AI transcription' : 'Requires API key configuration',
+        description: isWhisperAvailable 
+          ? `High-accuracy AI transcription${isTTSAvailable ? ' + TTS' : ''}` 
+          : 'Requires API key configuration',
         available: isWhisperAvailable,
-        type: 'whisper' as const
+        type: 'whisper' as const,
+        ttsAvailable: isTTSAvailable
       };
     }
   };
@@ -139,6 +223,18 @@ const SpeechChat: React.FC = () => {
           icon: <Loader className="h-8 w-8 text-white animate-spin" />,
           className: 'bg-gray-400 cursor-not-allowed',
           title: 'Processing with Whisper AI...'
+        };
+      case 'loading-audio':
+        return {
+          icon: <Loader className="h-8 w-8 text-white animate-spin" />,
+          className: 'bg-purple-500 cursor-not-allowed',
+          title: 'Loading audio from TTS API...'
+        };
+      case 'playing-audio':
+        return {
+          icon: <Volume2 className="h-8 w-8 text-white" />,
+          className: 'bg-purple-500 cursor-not-allowed',
+          title: 'Playing audio...'
         };
       default:
         if (!providerInfo.available) {
@@ -245,6 +341,18 @@ const SpeechChat: React.FC = () => {
               Processing with Whisper AI...
             </p>
           )}
+          {state === 'loading-audio' && (
+            <p className="text-purple-500 font-medium flex items-center justify-center">
+              <Loader className="h-4 w-4 mr-2 animate-spin" />
+              Asking chatbot... {chunksReceived > 0 && `(${chunksReceived} chunks received)`}
+            </p>
+          )}
+          {state === 'playing-audio' && (
+            <p className="text-purple-500 font-medium flex items-center justify-center">
+              <Volume2 className="h-4 w-4 mr-2" />
+              Playing response... {playbackProgress.total > 0 && `(${playbackProgress.current}/${playbackProgress.total})`}
+            </p>
+          )}
           {state === 'idle' && (
             <p className="text-gray-500">
               {providerInfo.available ? 'Ready for speech input' : 'Speech recognition unavailable'}
@@ -266,29 +374,110 @@ const SpeechChat: React.FC = () => {
               <h3 className="text-sm font-semibold text-gray-700">
                 Transcription:
               </h3>
-              <button
-                onClick={handleClear}
-                className="text-red-500 hover:text-red-700 transition-colors"
-                title="Clear transcription"
-              >
-                <Trash2 className="h-4 w-4" />
-              </button>
+              <div className="flex space-x-2">
+                {/* Chatbot Controls */}
+                {providerInfo.ttsAvailable && (
+                  <>
+                    {state === 'playing-audio' || state === 'loading-audio' ? (
+                      <button
+                        onClick={stopChatbot}
+                        className="text-purple-500 hover:text-purple-700 transition-colors"
+                        title="Stop chatbot response"
+                      >
+                        <Pause className="h-4 w-4" />
+                      </button>
+                    ) : (
+                      <button
+                        onClick={askChatbot}
+                        disabled={state !== 'idle'}
+                        className="text-purple-500 hover:text-purple-700 disabled:text-gray-400 transition-colors"
+                        title="Ask chatbot this question"
+                      >
+                        <Play className="h-4 w-4" />
+                      </button>
+                    )}
+                  </>
+                )}
+                <button
+                  onClick={handleClear}
+                  className="text-red-500 hover:text-red-700 transition-colors"
+                  title="Clear transcription"
+                >
+                  <Trash2 className="h-4 w-4" />
+                </button>
+              </div>
             </div>
-            <p className="text-gray-800 leading-relaxed">{transcription}</p>
+            <p className="text-gray-800 leading-relaxed mb-3">{transcription}</p>
+            
+            {/* Auto-chatbot Toggle */}
+            {providerInfo.ttsAvailable && (
+              <div className="space-y-2 pt-2 border-t border-gray-200">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-gray-600">Auto-ask chatbot</span>
+                  <button
+                    onClick={toggleAutoChatbot}
+                    className={`flex items-center space-x-1 text-xs px-2 py-1 rounded transition-colors ${
+                      autoChatbot 
+                        ? 'bg-purple-100 text-purple-700 hover:bg-purple-200' 
+                        : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                    }`}
+                  >
+                    {autoChatbot ? <Volume2 className="h-3 w-3" /> : <VolumeX className="h-3 w-3" />}
+                    <span>{autoChatbot ? 'ON' : 'OFF'}</span>
+                  </button>
+                </div>
+                
+                {/* Streaming Quality Toggle */}
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-gray-600">Audio quality</span>
+                  <select
+                    onChange={(e) => {
+                      if (ttsServiceRef.current) {
+                        ttsServiceRef.current.setOptimizationLevel(e.target.value as any);
+                      }
+                    }}
+                    className="text-xs px-1 py-0.5 rounded border border-gray-300 bg-white"
+                    defaultValue="stable"
+                  >
+                    <option value="minimal">🔥 Minimal (64KB)</option>
+                    <option value="stable">✨ Stable (32KB)</option>
+                    <option value="low">📶 Low (16KB)</option>
+                    <option value="medium">⚡ Medium (8KB)</option>
+                    <option value="high">🚀 High (4KB)</option>
+                    <option value="ultra">💨 Ultra (2KB)</option>
+                  </select>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
         {/* Instructions */}
         <div className="text-center">
           <div className="bg-gray-50 rounded-lg p-4">
-            <h4 className="font-semibold text-gray-800 mb-2">Smart Detection:</h4>
+            <h4 className="font-semibold text-gray-800 mb-2">
+              {providerInfo.ttsAvailable ? 'AI Chatbot System:' : 'Smart Detection:'}
+            </h4>
             <div className="text-gray-600 text-sm space-y-1">
-              <p>✅ <strong>Auto-selects</strong> the best available method</p>
-              <p>🎤 <strong>Native first:</strong> Instant recognition when supported</p>
-              <p>🤖 <strong>Whisper fallback:</strong> High accuracy when configured</p>
-              <p className="text-xs text-gray-500 mt-2">
-                No manual switching needed - just click and speak!
-              </p>
+              {providerInfo.ttsAvailable ? (
+                <>
+                  <p>🤖 <strong>AI Chatbot:</strong> Speak → Question → AI Response</p>
+                  <p>🎤 <strong>Speech recognition:</strong> {providerInfo.type === 'native' ? 'Instant' : 'High accuracy'}</p>
+                  <p>🔊 <strong>Streaming audio:</strong> {autoChatbot ? 'Auto-enabled' : 'Manual control'}</p>
+                  <p className="text-xs text-gray-500 mt-2">
+                    Full AI conversation with streaming audio responses!
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p>✅ <strong>Auto-selects</strong> the best available method</p>
+                  <p>🎤 <strong>Native first:</strong> Instant recognition when supported</p>
+                  <p>🤖 <strong>Whisper fallback:</strong> High accuracy when configured</p>
+                  <p className="text-xs text-amber-600 mt-2">
+                    💡 Add chatbot API configuration for AI conversations
+                  </p>
+                </>
+              )}
             </div>
           </div>
         </div>
